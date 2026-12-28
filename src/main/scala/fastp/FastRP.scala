@@ -3,130 +3,225 @@ package fastp
 import dev.ludovic.netlib.blas.BLAS
 import org.apache.spark.SparkContext
 import org.apache.spark.broadcast.Broadcast
-import org.apache.spark.graphx.{EdgeDirection, EdgeTriplet, Graph, TripletFields, VertexId, VertexRDD}
+import org.apache.spark.graphx.{EdgeDirection, EdgeTriplet, Graph, VertexId, VertexRDD}
+import org.apache.spark.mllib.linalg.Vectors
+import org.apache.spark.mllib.stat.Statistics
 
+import scala.reflect.ClassTag
 import scala.util.Random
 
 object FastRP {
   private lazy val blas: BLAS = BLAS.getInstance()
 
+  final case class KnnResult[VD](vertexId: VertexId, value: VD, distance: Double)
+
+  implicit final class FastRPGraphOps[A](private val graph: Graph[A, Double]) extends AnyVal {
+    def fastRP(config: FastRPConfig = FastRPConfig()): Graph[Array[Double], Double] =
+      FastRP.embed(graph, config)
+  }
+
+  /** Compute FastRP node embeddings on a GraphX graph using the supplied configuration. */
+  def embed[A](graph: Graph[A, Double], config: FastRPConfig = FastRPConfig()): Graph[Array[Double], Double] = {
+    val initializedGraph = createInitialVector(graph, config.sparsity, config.dimensions, config.useVertexFeatures, config.seed)
+    val weightsArray = config.weights.toArray
+    config.algorithm match {
+      case FastRPAlgorithm.AggregateMessages =>
+        DistributedFastRP.run(initializedGraph, weightsArray, config.r0)
+      case FastRPAlgorithm.Pregel =>
+        fastRPPregelImpl(initializedGraph, config.dimensions, weightsArray, config.r0)
+    }
+  }
+
+  /** Convenience helper returning only the vertex embeddings RDD. */
+  def embedVertices[A](graph: Graph[A, Double], config: FastRPConfig = FastRPConfig()): VertexRDD[Array[Double]] =
+    embed(graph, config).vertices
+
+  /** Zero-mean, unit-variance column standardization for embedding vectors (safe for zero-variance columns). */
+  def standardize(embeddings: VertexRDD[Array[Double]]): VertexRDD[Array[Double]] = {
+    val stats = Statistics.colStats(embeddings.map { case (_, v) => Vectors.dense(v) })
+    val mean = stats.mean.toArray
+    val stddev = stats.variance.toArray.map(v => if (v > 0.0) math.sqrt(v) else 1.0)
+    val statsBc = embeddings.sparkContext.broadcast((mean, stddev))
+    embeddings.mapValues { x =>
+      val (m, s) = statsBc.value
+      val result = new Array[Double](x.length)
+      var i = 0
+      while (i < x.length) {
+        result(i) = (x(i) - m(i)) / s(i)
+        i += 1
+      }
+      result
+    }
+  }
+
+  /** Return the k nearest vertices by cosine distance (ascending), optionally excluding a vertex ID. */
+  def queryKnn(
+      embeddings: VertexRDD[Array[Double]],
+      queryVector: Array[Double],
+      k: Int = 10,
+      excludeSelf: Option[VertexId] = None
+  ): Array[(VertexId, Double)] = {
+    require(k > 0, s"k must be > 0, got $k")
+    val queryBc = embeddings.sparkContext.broadcast(queryVector)
+    try {
+      val scored = excludeSelf match {
+        case Some(selfId) => embeddings.filter { case (id, _) => id != selfId }
+        case None => embeddings
+      }
+      scored
+        .mapValues(arr => cosineDistance(arr, queryBc.value))
+        .takeOrdered(k)(Ordering.by[(VertexId, Double), Double](_._2))
+    } finally {
+      queryBc.destroy()
+    }
+  }
+
+  /** Return the k nearest labeled vertices by cosine distance (ascending), optionally excluding a vertex ID. */
+  def queryKnn[VD: ClassTag](
+      embeddings: VertexRDD[Array[Double]],
+      labels: VertexRDD[VD],
+      queryVector: Array[Double],
+      k: Int,
+      excludeSelf: Option[VertexId]
+  ): Array[KnnResult[VD]] = {
+    require(k > 0, s"k must be > 0, got $k")
+    val queryBc = embeddings.sparkContext.broadcast(queryVector)
+    try {
+      val scored = excludeSelf match {
+        case Some(selfId) => embeddings.filter { case (id, _) => id != selfId }
+        case None => embeddings
+      }
+      scored
+        .mapValues(arr => cosineDistance(arr, queryBc.value))
+        .innerJoin(labels) { (id, dist, label) => KnnResult(id, label, dist) }
+        .values
+        .takeOrdered(k)(Ordering.by[KnnResult[VD], Double](_.distance))
+    } finally {
+      queryBc.destroy()
+    }
+  }
+
+  /** Return the k nearest labeled vertices by cosine distance (ascending). */
+  def queryKnn[VD: ClassTag](
+      embeddings: VertexRDD[Array[Double]],
+      labels: VertexRDD[VD],
+      queryVector: Array[Double],
+      k: Int
+  ): Array[KnnResult[VD]] = queryKnn(embeddings, labels, queryVector, k, excludeSelf = None)
+
+  @deprecated("Use FastRP.embed(graph, FastRPConfig(...)) instead", "0.2.0")
   def fastRPAM[A](graph: Graph[A, Double], dimensions: Int, weights: Array[Double], sparsity: Int = 3, r0: Double = 0.0, initOrNot: Boolean = true): Graph[Array[Double], Double] = {
-
-    val initializedGraph: Graph[Array[Double], Double] = createInitialVector(graph, sparsity, dimensions, initOrNot)
-
-    DistributedFastRP.run(initializedGraph, weights, r0)
+    val config = FastRPConfig(
+      dimensions = dimensions,
+      weights = weights.toVector,
+      sparsity = sparsity,
+      r0 = r0,
+      useVertexFeatures = initOrNot,
+      algorithm = FastRPAlgorithm.AggregateMessages
+    )
+    embed(graph, config)
   }
 
+  @deprecated("Use FastRP.embed(graph, FastRPConfig(..., algorithm = FastRPAlgorithm.Pregel)) instead", "0.2.0")
   def fastRPPregel[A](graph: Graph[A, Double], dimensions: Int, weights: Array[Double], sparsity: Int = 3, r0: Double = 0.0, initOrNot: Boolean = true): Graph[Array[Double], Double] = {
-
-    val initializedGraph: Graph[Array[Double], Double] = createInitialVector(graph, sparsity, dimensions, initOrNot)
-
-    fastRPPregelImpl(initializedGraph, dimensions, weights, r0)
+    val config = FastRPConfig(
+      dimensions = dimensions,
+      weights = weights.toVector,
+      sparsity = sparsity,
+      r0 = r0,
+      useVertexFeatures = initOrNot,
+      algorithm = FastRPAlgorithm.Pregel
+    )
+    embed(graph, config)
   }
 
-  private def createInitialVector[A](graph: Graph[A, Double], sparsity: Int, dimensions: Int, initOrNot: Boolean = true): Graph[Array[Double], Double] = {
+  @deprecated("Use FastRP.queryKnn instead, which returns results rather than printing to stdout", "0.2.0")
+  def query_knn(vectorRDD: VertexRDD[Array[Double]], domains: VertexRDD[String], k: Int = 10, query_array: Array[Double]): Unit = {
+    queryKnn(vectorRDD, domains, query_array, k + 1).foreach { r =>
+      println((r.distance, (r.vertexId, r.value)))
+    }
+  }
+
+  private def createInitialVector[A](
+      graph: Graph[A, Double],
+      sparsity: Int,
+      dimensions: Int,
+      initOrNot: Boolean,
+      seed: Long
+  ): Graph[Array[Double], Double] = {
     val coeff = math.sqrt(sparsity)
-    val initializedGraph: Graph[Array[Double], Double] = graph.mapVertices((id, v) => {
-      val initArray: Array[Double] = v match {
+    graph.mapVertices((id, v) => {
+      v match {
         case arr: Array[Double] if initOrNot => arr
         case _ =>
-          val random = new Random(id)
-          val seeds = generateSparseSeedBLAS(dimensions, coeff, sparsity, random)
-          seeds
+          val random = new Random(id ^ seed)
+          generateSparseSeedBLAS(dimensions, coeff, sparsity, random)
       }
-      initArray
     })
-    initializedGraph
   }
 
-  private def fastRPPregelImpl[A](initializedGraph: Graph[Array[Double], Double], dimensions: Int, weights: Array[Double], r0: Double = 0.0): Graph[Array[Double], Double] = {
-
+  private def fastRPPregelImpl(initializedGraph: Graph[Array[Double], Double], dimensions: Int, weights: Array[Double], r0: Double = 0.0): Graph[Array[Double], Double] = {
     val sc: SparkContext = initializedGraph.vertices.sparkContext
     val newWeights: Array[Double] = r0 +: weights
-
     val weightsBc: Broadcast[Array[Double]] = sc.broadcast(newWeights)
 
     val firstMsg = FastRPMessage(0, Array.fill(dimensions)(0.0), 1)
 
-    val sendMsg = { (triplet: EdgeTriplet[FastRPVertex, Double]) => {
+    val sendMsg = { (triplet: EdgeTriplet[FastRPVertex, Double]) =>
       Iterator((triplet.dstId, FastRPMessage(triplet.srcAttr.iteration,
-                multiplyVectorByScalar(triplet.srcAttr.embedding, triplet.attr), 1)))
-      }
+        multiplyVectorByScalar(triplet.srcAttr.embedding, triplet.attr), 1)))
     }
 
-    val mergeMsg = { (msg1: FastRPMessage, msg2: FastRPMessage) => {
-        FastRPMessage(msg1.iteration, addVectors(msg1.vector, msg2.vector), msg1.degreeCount + msg2.degreeCount)
-      }
+    val mergeMsg = { (msg1: FastRPMessage, msg2: FastRPMessage) =>
+      FastRPMessage(msg1.iteration, addVectors(msg1.vector, msg2.vector), msg1.degreeCount + msg2.degreeCount)
     }
 
-    val vprog = { (_: VertexId, vertexAttr: FastRPVertex, msg: FastRPMessage) => {
+    val vprog = { (_: VertexId, vertexAttr: FastRPVertex, msg: FastRPMessage) =>
       val avgVector = if (msg.iteration == 0) {
-          vertexAttr.embedding
-        } else {
-          multiplyVectorByScalar(msg.vector, 1.0 / msg.degreeCount)
-        }
+        vertexAttr.embedding
+      } else {
+        multiplyVectorByScalar(msg.vector, 1.0 / msg.degreeCount)
+      }
       val wi = weightsBc.value(msg.iteration)
       val aggrEmbedding = multiplyVectorByScalar(normalize(avgVector), wi)
-
       FastRPVertex(vertexAttr.iteration + 1, addVectors(aggrEmbedding, vertexAttr.aggrEmbedding), avgVector)
-      }
     }
 
     val pregelGraph: Graph[FastRPVertex, Double] = initializedGraph
       .mapVertices((_, v) => FastRPVertex(0, Array.fill(dimensions)(0.0), v))
 
-     val finishedGraph: Graph[FastRPVertex, Double] = pregelGraph
+    val finishedGraph: Graph[FastRPVertex, Double] = pregelGraph
       .pregel(initialMsg = firstMsg,
         maxIterations = weightsBc.value.length - 1,
         activeDirection = EdgeDirection.Either)(vprog, sendMsg, mergeMsg)
 
-    finishedGraph
-      .mapVertices((_, v) => v.aggrEmbedding)
-  }
-
-  def query_knn(vectorRDD: VertexRDD[Array[Double]], domains: VertexRDD[String], k: Int = 10, query_array: Array[Double]): Unit = {
-    val queryBc = vectorRDD.sparkContext.broadcast(query_array)
-
-    vectorRDD.mapValues(arr => {
-        cosineDistance(arr, queryBc.value)
-      })
-      .join(domains)
-      .map(tpl => (tpl._2._1, (tpl._1, tpl._2._2)))
-      .takeOrdered(k + 1)(Ordering.by(_._1))
-      .foreach(println)
+    finishedGraph.mapVertices((_, v) => v.aggrEmbedding)
   }
 
   def euclideanDistance(v1: Array[Double], v2: Array[Double]): Double = {
     require(v1.length == v2.length, "Both input vectors should have the same length")
-
     val dotProduct = blas.ddot(v1.length, v1, 1, v2, 1)
     val norm1 = blas.dnrm2(v1.length, v1, 1)
     val norm2 = blas.dnrm2(v2.length, v2, 1)
-
-    val euclideanDist: Double = Math.sqrt(norm1 * norm1 + norm2 * norm2 - 2 * dotProduct)
-    euclideanDist
+    Math.sqrt(norm1 * norm1 + norm2 * norm2 - 2 * dotProduct)
   }
 
   def cosineDistance(v1: Array[Float], v2: Array[Float]): Float = {
     require(v1.length == v2.length, "Both input vectors should have the same length")
-
     val dotProduct = blas.sdot(v1.length, v1, 1, v2, 1)
     val norm1 = blas.snrm2(v1.length, v1, 1)
     val norm2 = blas.snrm2(v2.length, v2, 1)
     val cosineSimilarity = dotProduct / (norm1 * norm2)
-    val cosineDistance = 1 - cosineSimilarity
-    cosineDistance
+    1.0f - cosineSimilarity
   }
 
   def cosineDistance(v1: Array[Double], v2: Array[Double]): Double = {
     require(v1.length == v2.length, "Both input vectors should have the same length")
-
     val dotProduct = blas.ddot(v1.length, v1, 1, v2, 1)
     val norm1 = blas.dnrm2(v1.length, v1, 1)
     val norm2 = blas.dnrm2(v2.length, v2, 1)
     val cosineSimilarity = dotProduct / (norm1 * norm2)
-    val cosineDistance = 1 - cosineSimilarity
-    cosineDistance
+    1.0 - cosineSimilarity
   }
 
   def normalize(v: Array[Double]): Array[Double] = {
@@ -149,27 +244,28 @@ object FastRP {
   }
 
   def generateSparseSeedBLAS(dimensions: Int, coeff: Double, sparsity: Int, random: Random): Array[Double] = {
-
     val vec = Array.fill(dimensions)(0.0)
-    (0 until dimensions).foreach { i =>
+    var i = 0
+    while (i < dimensions) {
       val r = random.nextDouble()
       if (r < 0.5 / sparsity) vec(i) = coeff
       else if (r < 1.0 / sparsity) vec(i) = -coeff
+      i += 1
     }
     vec
   }
 
   def generateDenseSeedBLAS(dimensions: Int, random: Random): Array[Double] = {
     val vec = Array.fill(dimensions)(0.0)
-    (0 until dimensions).foreach(i => vec(i) = random.nextGaussian())
+    var i = 0
+    while (i < dimensions) {
+      vec(i) = random.nextGaussian()
+      i += 1
+    }
     vec
   }
 
   case class FastRPMessage(iteration: Int, vector: Array[Double], degreeCount: Int)
 
   case class FastRPVertex(iteration: Int, aggrEmbedding: Array[Double], embedding: Array[Double])
-
-  case class FastRPAMVertex(vector: Array[Double])
-
-  case class FastRPAMMessage(vector: Array[Double], degreeCount: Int)
-  }
+}
