@@ -3,7 +3,9 @@ package commoncrawl
 import org.apache.spark.graphx._
 import org.apache.spark.rdd.RDD
 import org.apache.spark.storage.StorageLevel
-import org.apache.spark.{SparkConf, SparkContext}
+import org.apache.spark.{HashPartitioner, SparkConf, SparkContext}
+
+import java.nio.file.Paths
 
 import scala.reflect.ClassTag
 
@@ -203,19 +205,23 @@ object CommonCrawlDatasets {
   }
 
   def load_graph[VD: ClassTag, ED: ClassTag](sc: SparkContext, path: String, numPartitions: Int = 128, undirected: Boolean = true): Graph[VD, ED] = {
-    val vertices = sc.objectFile[(VertexId, VD)](path + "\\vertices\\")
-    val edgesBase = sc.objectFile[Edge[ED]](path + "\\edges\\")
+    val vertices = sc.objectFile[(VertexId, VD)](Paths.get(path, "vertices").toString)
+      .coalesce(numPartitions)
+      .partitionBy(new HashPartitioner(numPartitions))
+    val edgesBase = sc.objectFile[Edge[ED]](Paths.get(path, "edges").toString)
+      .coalesce(numPartitions)
     val edges = if (undirected) {
-      val cached = edgesBase.cache()
-      cached.union(cached.map(e => Edge(e.dstId, e.srcId, e.attr)))
+      edgesBase.flatMap(e => Iterator(e, Edge(e.dstId, e.srcId, e.attr)))
     } else edgesBase
 
-    Graph(vertices.repartition(numPartitions),
-        edges.repartition(numPartitions),
+    // The saved edge partitions can be read together without reshuffling the graph.
+    val partitionedEdges = if (edges.getNumPartitions == numPartitions) edges else edges.repartition(numPartitions)
+
+    Graph(vertices,
+        partitionedEdges,
         defaultVertexAttr = null.asInstanceOf[VD],
-        edgeStorageLevel = StorageLevel.MEMORY_ONLY,
-        vertexStorageLevel = StorageLevel.MEMORY_ONLY)
-      .partitionBy(PartitionStrategy.EdgePartition1D, numPartitions)
+        edgeStorageLevel = StorageLevel.MEMORY_AND_DISK,
+        vertexStorageLevel = StorageLevel.MEMORY_AND_DISK)
   }
 
 }

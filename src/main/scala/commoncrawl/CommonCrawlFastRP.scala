@@ -46,28 +46,28 @@ object CommonCrawlFastRP {
     val weights: Array[Double] = Array(0.0, 0.0, 1.0, 1.0, 0.5, 0.1, 0.025)
     val fastRP10k: Graph[Array[Double], Double] = fastRPAM(graph10k, 256, weights, r0=0.0001)
 
-    val stats = Statistics.colStats(fastRP10k.vertices.map(x => Vectors.dense(x._2)))
+    val embeddings = fastRP10k.vertices.persist(StorageLevel.MEMORY_AND_DISK)
+    val stats = Statistics.colStats(embeddings.map(x => Vectors.dense(x._2)))
     println(stats.max.toString)
     println(stats.min.toString)
     println(stats.variance.toString)
     println(stats.mean.toString)
     println(stats.normL1.toString)
     println(stats.normL2.toString)
-    val statsBc = sc.broadcast(stats)
+    val statsBc = sc.broadcast((stats.mean.toArray, stats.variance.toArray.map(math.sqrt)))
 
-    val normedVertexVectors = fastRP10k
-      .mapVertices { (_, x) =>
-        val mean = statsBc.value.mean.toArray
-        val variance = statsBc.value.variance.toArray
+    val normedVertexVectors = embeddings
+      .mapValues { x =>
+        val (mean, stddev) = statsBc.value
         val result = new Array[Double](x.length)
         var i = 0
         while (i < x.length) {
-          result(i) = (x(i) - mean(i)) / Math.sqrt(variance(i))
+          result(i) = (x(i) - mean(i)) / stddev(i)
           i += 1
         }
         result
       }
-      .vertices
+      .persist(StorageLevel.MEMORY_AND_DISK)
 
     normedVertexVectors
       .mapValues(x => x.mkString("Array(", ", ", ")"))
@@ -75,36 +75,31 @@ object CommonCrawlFastRP {
       .foreach(println)
 
     classify_website(normedVertexVectors, graph10k.vertices)
+    embeddings.unpersist()
 
-    // Collect vertex name→id and id→vector maps once to avoid 26 separate RDD scan jobs
-    val vertexNameToId: Map[String, VertexId] =
-      graph10k.vertices.map { case (id, name) => (name, id) }.collectAsMap().toMap
-    val vertexIdToVector: Map[VertexId, Array[Double]] =
-      normedVertexVectors.collectAsMap().toMap
+    val queries = Seq(
+      "query" -> "com.nytimes", "query2" -> "com.arsenal", "query3" -> "com.delta",
+      "query4" -> "com.latimes", "query5" -> "com.mckinsey", "query6" -> "com.wikihow",
+      "query7" -> "com.hardrock", "query8" -> "com.renegadehealth", "query9" -> "com.google",
+      "query11" -> "org.python", "query12" -> "com.twitter", "query13" -> "org.4chan",
+      "query14" -> "com.apple", "query10" -> "org.scala-lang", "query16" -> "org.apache.spark",
+      "query17" -> "org.scikit-learn", "query18" -> "org.tensorflow"
+    )
+    val sites = queries.iterator.map(_._2).toSet
+    val queryVectors = graph10k.vertices
+      .filter { case (_, name) => sites(name) }
+      .innerJoin(normedVertexVectors) { (_, name, vector) => (name, vector) }
+      .values.collectAsMap()
 
-    def queryLocal(label: String, site: String): Unit = {
+    queries.foreach { case (label, site) =>
       println(label)
-      val qVec = vertexIdToVector(vertexNameToId(site))
-      query_knn(normedVertexVectors, graph10k.vertices, 10, qVec)
+      queryVectors.get(site) match {
+        case Some(vector) =>
+          query_knn(normedVertexVectors, graph10k.vertices, 10, vector)
+        case None =>
+          println(s"Skipping query for missing site: $site")
+      }
     }
-
-    queryLocal("query", "com.nytimes")
-    queryLocal("query2", "com.arsenal")
-    queryLocal("query3", "com.delta")
-    queryLocal("query4", "com.latimes")
-    queryLocal("query5", "com.mckinsey")
-    queryLocal("query6", "com.wikihow")
-    queryLocal("query7", "com.hardrock")
-    queryLocal("query8", "com.renegadehealth")
-    queryLocal("query9", "com.google")
-    queryLocal("query11", "org.python")
-    queryLocal("query12", "com.twitter")
-    queryLocal("query13", "org.4chan")
-    queryLocal("query14", "com.apple")
-    queryLocal("query10", "org.scala-lang")
-    queryLocal("query16", "org.apache.spark")
-    queryLocal("query17", "org.scikit-learn")
-    queryLocal("query18", "org.tensorflow")
 
   }
 

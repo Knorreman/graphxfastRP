@@ -3,12 +3,8 @@ package fastp
 import dev.ludovic.netlib.blas.BLAS
 import org.apache.spark.SparkContext
 import org.apache.spark.broadcast.Broadcast
-import org.apache.spark.graphx.{EdgeContext, EdgeDirection, EdgeTriplet, Graph, PartitionStrategy, TripletFields, VertexId, VertexRDD}
-import org.apache.spark.rdd.RDD
-import org.apache.spark.storage.StorageLevel
+import org.apache.spark.graphx.{EdgeDirection, EdgeTriplet, Graph, TripletFields, VertexId, VertexRDD}
 
-import scala.Option
-import scala.collection.mutable.ArrayBuffer
 import scala.util.Random
 
 object FastRP {
@@ -18,7 +14,7 @@ object FastRP {
 
     val initializedGraph: Graph[Array[Double], Double] = createInitialVector(graph, sparsity, dimensions, initOrNot)
 
-    fastRPAMImpl(initializedGraph, weights, r0)
+    DistributedFastRP.run(initializedGraph, weights, r0)
   }
 
   def fastRPPregel[A](graph: Graph[A, Double], dimensions: Int, weights: Array[Double], sparsity: Int = 3, r0: Double = 0.0, initOrNot: Boolean = true): Graph[Array[Double], Double] = {
@@ -86,67 +82,6 @@ object FastRP {
 
     finishedGraph
       .mapVertices((_, v) => v.aggrEmbedding)
-  }
-
-  private def fastRPAMImpl[A](initializedGraph: Graph[Array[Double], Double], weights: Array[Double], r0: Double = 0.0): Graph[Array[Double], Double] = {
-
-    val checkpointInterval = 3
-    val partialResults: ArrayBuffer[(Graph[Array[Double], Double], Double)] = ArrayBuffer()
-    var iterGraph: Graph[Array[Double], Double] = initializedGraph
-    var iterationCount = 0
-
-    if (r0 != 0.0) {
-      iterGraph.vertices.persist(StorageLevel.MEMORY_AND_DISK_SER)
-      iterGraph.edges.persist(StorageLevel.MEMORY_AND_DISK_SER)
-      partialResults += Tuple2(iterGraph, r0)
-    }
-
-    for (weight <- weights) {
-      val messages: VertexRDD[FastRPAMMessage] = iterGraph
-        .mapVertices((_, v) => FastRPAMVertex(v))
-        .aggregateMessages[FastRPAMMessage](sendMsg, mergeMsg, TripletFields.Src)
-
-      val scaledMessages: VertexRDD[Array[Double]] = messages
-        .mapValues(v => multiplyVectorByScalar(v.vector, 1.0 / v.degreeCount))
-
-      val prevGraph = iterGraph
-      iterGraph = iterGraph.outerJoinVertices(scaledMessages) {
-        case (_, _, Some(vector)) => vector
-        case (_, firstVector, None) => firstVector
-      }
-
-      iterGraph.vertices.persist(StorageLevel.MEMORY_AND_DISK_SER)
-      iterGraph.edges.persist(StorageLevel.MEMORY_AND_DISK_SER)
-
-      iterationCount += 1
-      if (iterationCount % checkpointInterval == 0) {
-        iterGraph.vertices.checkpoint()
-        iterGraph.edges.checkpoint()
-      }
-
-      prevGraph.unpersist(blocking = false)
-      partialResults += Tuple2(iterGraph, weight)
-    }
-
-    partialResults
-      .map(tpl => tpl._1.mapVertices((_, v) => multiplyVectorByScalar(normalize(v), tpl._2)))
-      .reduceLeft((a, b) => a.outerJoinVertices(b.vertices) {
-          case (_, v1, Some(v2)) => addVectors(v1, v2)
-          case (_, v1, _) => v1
-        }
-      ).mapVertices((_, v) => v.toArray)
-  }
-
-  private def sendMsg(edge: EdgeContext[FastRPAMVertex, Double, FastRPAMMessage]): Unit = {
-    val srcVectorScaled = multiplyVectorByScalar(edge.srcAttr.vector, edge.attr)
-//    val dstVectorScaled = multiplyVectorByScalar(edge.dstAttr.vector, edge.attr)
-
-    edge.sendToDst(FastRPAMMessage(srcVectorScaled, 1))
-//    edge.sendToSrc(FastRPAMMessage(dstVectorScaled, 1))
-  }
-
-  private def mergeMsg(msg1: FastRPAMMessage, msg2: FastRPAMMessage): FastRPAMMessage = {
-    FastRPAMMessage(addVectors(msg1.vector, msg2.vector), msg1.degreeCount + msg2.degreeCount)
   }
 
   def query_knn(vectorRDD: VertexRDD[Array[Double]], domains: VertexRDD[String], k: Int = 10, query_array: Array[Double]): Unit = {
