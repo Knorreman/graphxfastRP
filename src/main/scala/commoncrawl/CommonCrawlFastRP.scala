@@ -2,7 +2,8 @@ package commoncrawl
 
 import commoncrawl.CommonCrawlDatasets.{CommonCrawlEdges, CommonCrawlVertices, Ranks, save_path10k, save_path1m, save_path200k, save_path500k}
 import dev.ludovic.netlib.blas.BLAS
-import fastp.FastRP.{FastRPAMMessage, FastRPAMVertex, FastRPMessage, FastRPVertex, cosineDistance, fastRPAM, fastRPPregel, query_knn}
+import fastp.FastRP.{FastRPMessage, FastRPVertex, cosineDistance, embed, queryKnn, standardize}
+import fastp.FastRPConfig
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.graphx.{Graph, VertexId, VertexRDD}
 import org.apache.spark.mllib.classification.SVMWithSGD
@@ -31,7 +32,7 @@ object CommonCrawlFastRP {
       .set("spark.driver.memory", "45g")
       .set("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
       .registerKryoClasses(Array(classOf[Ranks], classOf[CommonCrawlVertices], classOf[CommonCrawlEdges], classOf[Array[Double]],
-        classOf[FastRPVertex], classOf[FastRPMessage], classOf[FastRPAMMessage], classOf[FastRPAMVertex]))
+        classOf[FastRPVertex], classOf[FastRPMessage]))
 
     val sc = new SparkContext(conf)
     sc.setLogLevel("WARN")
@@ -43,31 +44,12 @@ object CommonCrawlFastRP {
     println("www10k edges:")
     println(graph10k.edges.count())
 
-    val weights: Array[Double] = Array(0.0, 0.0, 1.0, 1.0, 0.5, 0.1, 0.025)
-    val fastRP10k: Graph[Array[Double], Double] = fastRPAM(graph10k, 256, weights, r0=0.0001)
+    val weights: Seq[Double] = Seq(0.0, 0.0, 1.0, 1.0, 0.5, 0.1, 0.025)
+    val config = FastRPConfig(dimensions = 256, weights = weights, r0 = 0.0001)
+    val fastRP10k: Graph[Array[Double], Double] = embed(graph10k, config)
 
     val embeddings = fastRP10k.vertices.persist(StorageLevel.MEMORY_AND_DISK)
-    val stats = Statistics.colStats(embeddings.map(x => Vectors.dense(x._2)))
-    println(stats.max.toString)
-    println(stats.min.toString)
-    println(stats.variance.toString)
-    println(stats.mean.toString)
-    println(stats.normL1.toString)
-    println(stats.normL2.toString)
-    val statsBc = sc.broadcast((stats.mean.toArray, stats.variance.toArray.map(math.sqrt)))
-
-    val normedVertexVectors = embeddings
-      .mapValues { x =>
-        val (mean, stddev) = statsBc.value
-        val result = new Array[Double](x.length)
-        var i = 0
-        while (i < x.length) {
-          result(i) = (x(i) - mean(i)) / stddev(i)
-          i += 1
-        }
-        result
-      }
-      .persist(StorageLevel.MEMORY_AND_DISK)
+    val normedVertexVectors = standardize(embeddings).persist(StorageLevel.MEMORY_AND_DISK)
 
     normedVertexVectors
       .mapValues(x => x.mkString("Array(", ", ", ")"))
@@ -95,7 +77,9 @@ object CommonCrawlFastRP {
       println(label)
       queryVectors.get(site) match {
         case Some(vector) =>
-          query_knn(normedVertexVectors, graph10k.vertices, 10, vector)
+          queryKnn(normedVertexVectors, graph10k.vertices, vector, k = 11).foreach { r =>
+            println((r.distance, (r.vertexId, r.value)))
+          }
         case None =>
           println(s"Skipping query for missing site: $site")
       }
@@ -110,7 +94,9 @@ object CommonCrawlFastRP {
     val query_id = vertices.map(_.swap)
       .lookup(site).head
     val query_vector = fastRPVertices.lookup(query_id).head
-    query_knn(fastRPVertices, vertices, 10, query_vector)
+    queryKnn(fastRPVertices, vertices, query_vector, k = 11).foreach { r =>
+      println((r.distance, (r.vertexId, r.value)))
+    }
   }
 
   def query_all_websites(vertices: VertexRDD[String],

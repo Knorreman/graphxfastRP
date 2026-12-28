@@ -1,6 +1,7 @@
 package CompanyKG
 
-import fastp.FastRP.{FastRPAMMessage, FastRPAMVertex, FastRPMessage, FastRPVertex, euclideanDistance, fastRPAM, fastRPPregel}
+import fastp.FastRP.{FastRPMessage, FastRPVertex, embed}
+import fastp.FastRPConfig
 import org.apache.spark.graphx.{Edge, Graph, GraphXUtils, PartitionStrategy}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.storage.StorageLevel
@@ -35,7 +36,7 @@ object CompanyKGFastRP {
       .set("spark.cleaner.referenceTracking.cleanCheckpoints", "true")
       .registerKryoClasses(Array(classOf[Array[Double]], classOf[Array[Float]],
         classOf[Vector[Double]], classOf[Vector[Object]], classOf[String],
-        classOf[FastRPVertex], classOf[FastRPMessage], classOf[FastRPAMMessage], classOf[FastRPAMVertex]))
+        classOf[FastRPVertex], classOf[FastRPMessage]))
 
     GraphXUtils.registerKryoClasses(conf)
 
@@ -58,12 +59,16 @@ object CompanyKGFastRP {
     val d = if (!initVectorOrNot) 8 else graph.vertices.values.first().length
     println("Number of features: " + d)
 
-    val weights = Array(0.75, 0.5, 0.25)
-    val fastRPGraph: Graph[Array[Double], Double] = fastRPAM[Array[Double]](graph,
-      dimensions = d,
-      weights = weights,
-      r0 = 1.0,
-      initOrNot = initVectorOrNot)
+    val weights = Seq(0.75, 0.5, 0.25)
+    val fastRPGraph: Graph[Array[Double], Double] = embed(
+      graph,
+      FastRPConfig(
+        dimensions = d,
+        weights = weights,
+        r0 = 1.0,
+        useVertexFeatures = initVectorOrNot
+      )
+    )
 
     fastRPGraph.vertices
       .sortByKey(ascending = true)
