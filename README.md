@@ -35,9 +35,9 @@ val builderConfig = FastRPConfig.builder()
 // Run embedding (returns Graph[Array[Double], Double])
 val embeddedGraph = FastRP.embed(graph, config)
 
-// Or implicit extension syntax / vertices-only helper
-val viaImplicit = graph.fastRP(config)
-val rawEmbeddings = FastRP.embedVertices(graph, config)
+// Or pass builderConfig using the implicit syntax / vertices-only helper
+val viaImplicit = graph.fastRP(builderConfig)
+val rawEmbeddings = FastRP.embedVertices(graph, builderConfig)
 
 // Zero-mean, unit-variance standardization (safe for zero-variance columns)
 val embeddings = FastRP.standardize(rawEmbeddings).cache()
