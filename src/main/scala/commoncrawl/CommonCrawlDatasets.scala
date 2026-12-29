@@ -32,86 +32,31 @@ object CommonCrawlDatasets {
     val sc = new SparkContext(conf)
     sc.setLogLevel("WARN")
 
-    println("Creating 10k subset")
-    sc.setJobDescription("Creating 10k subset")
-    val ccGraph10k = create_subset(sc, hc_limit = 10_000)
+    val subsets = Seq(
+      (10_000L, "10k", save_path10k),
+      (200_000L, "200k", save_path200k),
+      (500_000L, "500k", save_path500k),
+      (1_000_000L, "1m", save_path1m),
+      (5_000_000L, "5m", save_path5m)
+    )
 
-    println("Num Vertices 10k:")
-    println(ccGraph10k.vertices.count())
+    subsets.foreach { case (limit, label, savePath) =>
+      println(s"Creating $label subset")
+      sc.setJobDescription(s"Creating $label subset")
+      val ccGraph = create_subset(sc, hc_limit = limit)
 
-    println("Num edges 10k:")
-    println(ccGraph10k.edges.count())
+      println(s"Num Vertices $label:")
+      println(ccGraph.vertices.count())
 
-    println("Saving WWW-10K graph")
-    sc.setJobDescription("Saving WWW-10K graph")
-    save_graph(ccGraph10k, save_path10k)
+      println(s"Num edges $label:")
+      println(ccGraph.edges.count())
 
-    sc.getPersistentRDDs.foreach{ case (_, rdd) => rdd.unpersist(true) }
+      println(s"Saving WWW-${label.toUpperCase} graph")
+      sc.setJobDescription(s"Saving WWW-${label.toUpperCase} graph")
+      save_graph(ccGraph, savePath)
 
-    println("Creating 200k subset")
-    sc.setJobDescription("Creating 200k subset")
-    val ccGraph200k = create_subset(sc, hc_limit = 200_000)
-
-    println("Num Vertices 200k:")
-    println(ccGraph200k.vertices.count())
-
-    println("Num edges 200k:")
-    println(ccGraph200k.edges.count())
-
-    println("Saving WWW-200K graph")
-    sc.setJobDescription("Saving WWW-200K graph")
-    save_graph(ccGraph200k, save_path200k)
-
-    sc.getPersistentRDDs.foreach{ case (_, rdd) => rdd.unpersist(true) }
-
-    println("Creating 500k subset")
-    sc.setJobDescription("Creating 500k subset")
-    val ccGraph500k = create_subset(sc, hc_limit = 500_000)
-
-    println("Num Vertices 500k:")
-    println(ccGraph500k.vertices.count())
-
-    println("Num edges 500k:")
-    println(ccGraph500k.edges.count())
-
-    println("Saving WWW-500K graph")
-    sc.setJobDescription("Saving WWW-500K graph")
-    save_graph(ccGraph500k, save_path500k)
-
-    sc.getPersistentRDDs.foreach { case (_, rdd) => rdd.unpersist(true) }
-
-    println("Creating 1M subset")
-    sc.setJobDescription("Creating 1m subset")
-    val ccGraph1m = create_subset(sc, hc_limit = 1_000_000)
-
-    println("Num Vertices 1m:")
-    println(ccGraph1m.vertices.count())
-
-    println("Num edges 1m:")
-    println(ccGraph1m.edges.count())
-
-    println("Saving WWW-1M graph")
-    sc.setJobDescription("Saving WWW-1M graph")
-    save_graph(ccGraph1m, save_path1m)
-
-    sc.getPersistentRDDs.foreach { case (_, rdd) => rdd.unpersist(true) }
-
-
-    println("Creating 5m subset")
-    sc.setJobDescription("Creating 5m subset")
-    val ccGraph5m = create_subset(sc, hc_limit = 5_000_000)
-
-    println("Num Vertices 5m:")
-    println(ccGraph5m.vertices.count())
-
-    println("Num edges 5m:")
-    println(ccGraph5m.edges.count())
-
-    println("Saving WWW-5M graph")
-    sc.setJobDescription("Saving WWW-5M graph")
-    save_graph(ccGraph5m, save_path5m)
-
-    sc.getPersistentRDDs.foreach { case (_, rdd) => rdd.unpersist(true) }
+      sc.getPersistentRDDs.foreach { case (_, rdd) => rdd.unpersist(true) }
+    }
 
     sc.stop()
   }
@@ -129,10 +74,6 @@ object CommonCrawlDatasets {
       .map(tpl => (tpl._1.id, tpl._1.host))
 
     val edges: RDD[CommonCrawlEdges] = load_edges(sc)
-    val graph2: Graph[String, Double] = Graph.fromEdges(
-      edges.map(e => Edge(srcId = e.srcId, dstId = e.dstId, attr = 1.0)),
-      defaultValue = "")
-
     val filtered_edges = edges
       .keyBy(e => e.srcId)
       .join(filtered_processed_vertices)
@@ -200,8 +141,8 @@ object CommonCrawlDatasets {
   }
 
   def save_graph[VD, ED](graph: Graph[VD, ED], path: String): Unit = {
-    graph.vertices.saveAsObjectFile(path + "\\vertices")
-    graph.edges.saveAsObjectFile(path + "\\edges")
+    graph.vertices.saveAsObjectFile(Paths.get(path, "vertices").toString)
+    graph.edges.saveAsObjectFile(Paths.get(path, "edges").toString)
   }
 
   def load_graph[VD: ClassTag, ED: ClassTag](sc: SparkContext, path: String, numPartitions: Int = 128, undirected: Boolean = true): Graph[VD, ED] = {
