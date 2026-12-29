@@ -1,30 +1,20 @@
 package commoncrawl
 
-import commoncrawl.CommonCrawlDatasets.{CommonCrawlEdges, CommonCrawlVertices, Ranks, save_path10k, save_path1m, save_path200k, save_path500k}
-import dev.ludovic.netlib.blas.BLAS
-import fastp.FastRP.{FastRPMessage, FastRPVertex, cosineDistance, embed, queryKnn, standardize}
+import commoncrawl.CommonCrawlDatasets.{CommonCrawlEdges, CommonCrawlVertices, Ranks, save_path10k}
+import fastp.FastRP.{FastRPMessage, FastRPVertex, embed, queryKnn, standardize}
 import fastp.FastRPConfig
-import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.graphx.{Graph, VertexId, VertexRDD}
-import org.apache.spark.mllib.classification.SVMWithSGD
 import org.apache.spark.mllib.evaluation.MulticlassMetrics
 import org.apache.spark.mllib.feature.StandardScaler
 import org.apache.spark.mllib.linalg.Vectors
 import org.apache.spark.mllib.regression.LabeledPoint
-import org.apache.spark.mllib.stat.Statistics
 import org.apache.spark.mllib.tree.RandomForest
 import org.apache.spark.rdd.RDD
 import org.apache.spark.storage.StorageLevel
 import org.apache.spark.{SparkConf, SparkContext}
 
-import scala.collection.mutable.ArrayBuffer
-import scala.util.Random
-
 object CommonCrawlFastRP {
-  lazy val blas: BLAS = BLAS.getInstance()
-
   def main(args: Array[String]): Unit = {
-
     val conf = new SparkConf()
       .setAppName("FastRPCommonCrawl")
       .setMaster("local[*]")
@@ -84,94 +74,18 @@ object CommonCrawlFastRP {
           println(s"Skipping query for missing site: $site")
       }
     }
-
-  }
-
-  def query_website(site: String,
-                    vertices: VertexRDD[String],
-                    fastRPVertices: VertexRDD[Array[Double]]): Unit = {
-
-    val query_id = vertices.map(_.swap)
-      .lookup(site).head
-    val query_vector = fastRPVertices.lookup(query_id).head
-    queryKnn(fastRPVertices, vertices, query_vector, k = 11).foreach { r =>
-      println((r.distance, (r.vertexId, r.value)))
-    }
-  }
-
-  def query_all_websites(vertices: VertexRDD[String],
-                         fastRPVertices: VertexRDD[Array[Double]],
-                         k: Int = 10): Unit = {
-    val fastRPWithName = fastRPVertices
-      .join(vertices, 16)
-      .persist(StorageLevel.MEMORY_ONLY_SER)
-    fastRPWithName.count()
-    val cart = fastRPWithName
-      .cartesian(fastRPWithName)
-      .filter(tpl => tpl._1._1 != tpl._2._1)
-      .keyBy(tpl => tpl._1._1)
-      .mapValues(tpl => (tpl._1._2._2, tpl._2._2._2, cosineDistance(tpl._1._2._1, tpl._2._2._1)))
-      .persist(StorageLevel.MEMORY_ONLY_SER)
-    println("count of cartesian: " + cart.count())
-    println("Starting first method")
-    val now = System.nanoTime()
-    cart
-      .groupByKey()
-      .flatMapValues(tpl3 => {
-        tpl3.toArray.sortBy(_._3).zipWithIndex.take(k)
-      })
-      .values
-      .take(10*k)
-      .foreach(println)
-    val now2 = System.nanoTime()
-    println("Time taken: " + (now2 - now) / 1e9)
-
-    println("Starting second method")
-    val now3 = System.nanoTime()
-    cart
-      .aggregateByKey(ArrayBuffer.empty[(String, String, Double)])((arr, b) => {
-          arr += b
-        if (arr.length>k) {
-          arr.sortBy(_._3).take(k)
-        } else {
-          arr
-        }
-      },
-        (arr1, arr2) => {
-          val conc = (arr1 ++ arr2)
-          if (conc.length > k) {
-            conc.sortBy(_._3).take(k)
-          } else conc
-        }
-      )
-      .flatMapValues(_.zipWithIndex)
-      .values
-      .take(10 * k)
-      .foreach(println)
-
-    val now4 = System.nanoTime()
-    println("Time taken: " + (now4 - now3) / 1e9)
-
   }
 
   def classify_website(embeddings: VertexRDD[Array[Double]], websites: VertexRDD[String]): Unit = {
     val idAndDomain = websites
       .mapValues(web => web.split("\\.")(0))
-//      .mapValues(s => if ( s == "com") 1 else 0)
       .cache()
     val idAndDomainMap = idAndDomain.values
       .distinct()
       .zipWithIndex()
       .collectAsMap()
 
-//    idAndDomain
-//      .values
-//      .map(s => (s, 1))
-//      .countByKey()
-//      .foreach(println)
-
     val idAndDomainMapBc = websites.sparkContext.broadcast(idAndDomainMap)
-
     val idAndLabel = idAndDomain.mapValues(domain => idAndDomainMapBc.value(domain))
 
     val idAndLabeledPoint = embeddings.join(idAndLabel)
@@ -179,90 +93,36 @@ object CommonCrawlFastRP {
     println("Number of classes: " + idAndDomainMap.size)
 
     classify(idAndLabeledPoint, idAndDomainMap.size)
-
   }
 
   def classify(data: RDD[(VertexId, LabeledPoint)], numClasses: Int): Unit = {
     val std = new StandardScaler(withMean = true, withStd = true)
-
     val scaler = std.fit(data.values.map(lp => lp.features))
     val scaledData = data.mapValues(lp => LabeledPoint(lp.label, scaler.transform(lp.features))).cache()
-    val svm = new SVMWithSGD()
 
-    // Train a RandomForest model.
-    // Empty categoricalFeaturesInfo indicates all features are continuous.
     val categoricalFeaturesInfo = Map[Int, Int]()
     val numTrees = 16
-    val featureSubsetStrategy = "auto" // Let the algorithm choose.
+    val featureSubsetStrategy = "auto"
     val impurity = "gini"
     val maxDepth = 8
     val maxBins = 32
 
-    val splits = scaledData
-      .randomSplit(weights = Array(0.7, 0.3), seed = 42L)
-
+    val splits = scaledData.randomSplit(weights = Array(0.7, 0.3), seed = 42L)
     val train = splits(0).values.persist(StorageLevel.MEMORY_ONLY_SER)
     val test = splits(1).values.persist(StorageLevel.MEMORY_ONLY_SER)
 
-//    val model: SVMModel = svm.run(train)
-//    val model = new LogisticRegressionWithLBFGS()
-//          .setNumClasses(numClasses)
-//          .run(train)
-//        val model = new NaiveBayes().run(train)
-
-    val model = RandomForest.trainClassifier(train, numClasses, categoricalFeaturesInfo,
-                                numTrees, featureSubsetStrategy, impurity, maxDepth, maxBins)
+    val model = RandomForest.trainClassifier(
+      train, numClasses, categoricalFeaturesInfo,
+      numTrees, featureSubsetStrategy, impurity, maxDepth, maxBins
+    )
     val predictionAndLabels = test.map(lp => (model.predict(lp.features), lp.label))
+    val metrics = new MulticlassMetrics(predictionAndLabels)
 
-    // Instantiate metrics object
-    val metrics2 = new MulticlassMetrics(predictionAndLabels)
-
-    // Overall Statistics
-    val accuracy = metrics2.accuracy
     println("Summary Statistics")
-    println(s"Accuracy = $accuracy")
-
-    // Weighted stats
-    println(s"Weighted precision: ${metrics2.weightedPrecision}")
-    println(s"Weighted recall: ${metrics2.weightedRecall}")
-    println(s"Weighted F1 score: ${metrics2.weightedFMeasure}")
-    println(s"Weighted false positive rate: ${metrics2.weightedFalsePositiveRate}")
-
+    println(s"Accuracy = ${metrics.accuracy}")
+    println(s"Weighted precision: ${metrics.weightedPrecision}")
+    println(s"Weighted recall: ${metrics.weightedRecall}")
+    println(s"Weighted F1 score: ${metrics.weightedFMeasure}")
+    println(s"Weighted false positive rate: ${metrics.weightedFalsePositiveRate}")
   }
-
-  def random_project(vecRdd: RDD[(VertexId, Array[Float])], n_ht: Int = 10): RDD[(VertexId, Array[Double])] = {
-
-    val arrLength = vecRdd.first()._2.length
-    val rand = new Random(arrLength + 1)
-
-    val matrix = Array.fill(arrLength * n_ht)(0.0)
-    matrix.indices.foreach(i => {
-      matrix(i) = rand.nextDouble()
-    })
-
-    val bVector = Array.fill(n_ht)(0.0)
-    bVector.indices.foreach(i => {
-      matrix(i) = rand.nextDouble()
-    })
-    val matrixBc: Broadcast[Array[Double]] = vecRdd.context.broadcast(matrix)
-    val bVectorBc: Broadcast[Array[Double]] = vecRdd.context.broadcast(bVector)
-
-    val r = 2.0
-    vecRdd
-      .mapValues(_.map(_.toDouble))
-      .mapValues(v => matrix_vector_multiplication_add_vector(matrixBc.value, n_ht, arrLength, v, bVectorBc.value))
-      .mapValues(v => v.map(_ / r).map(Math.floor))
-  }
-
-  private def matrix_vector_multiplication_add_vector(matrix: Array[Double], rows: Int, cols: Int,
-                                                      vectorx: Array[Double],
-                                                      vectory: Array[Double]): Array[Double] = {
-
-    val vectorycopy = vectory.clone()
-
-    blas.dgemv("n", rows, cols, 1.0, matrix, rows,
-      vectorx, 1, 1.0, vectorycopy, 1)
-    vectorycopy
-  }
-
 }

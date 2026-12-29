@@ -12,9 +12,6 @@ object CompanyKGFastRP {
   private val root_path = "H:\\CompanyKGData\\"
   private val path_prefix = root_path + "nodes_feature_"
   private val msbert_path = path_prefix + "msbert.txt"
-  private val pause_path = path_prefix + "pause.txt"
-  private val ada2_path = path_prefix + "ada2.txt"
-  private val simcse_path = path_prefix + "simcse.txt"
   private val edges_path = root_path + "edges.txt"
 
   private val checkpoint_dir = root_path + "checkpoints_\\"
@@ -55,7 +52,6 @@ object CompanyKGFastRP {
     println(graph.vertices.count())
 
     val initVectorOrNot: Boolean = true
-//    val d = graph.vertices.values.first().length
     val d = if (!initVectorOrNot) 8 else graph.vertices.values.first().length
     println("Number of features: " + d)
 
@@ -83,7 +79,7 @@ object CompanyKGFastRP {
       .values
       .saveAsTextFile(path.replace(".", extraString))
 
-      println("Saving done!")
+    println("Saving done!")
     sc.stop(0)
   }
 
@@ -108,8 +104,7 @@ object CompanyKGFastRP {
 
     // Make the graph undirected
     val edges_parsed: RDD[Edge[Double]] = if (undirected) {
-      val cached = edges_base.cache()
-      cached.union(cached.map(e => Edge(e.dstId, e.srcId, e.attr)))
+      edges_base.flatMap(e => Iterator(e, Edge(e.dstId, e.srcId, e.attr)))
     } else edges_base
 
     Graph(vertices, edges_parsed,
@@ -117,5 +112,5 @@ object CompanyKGFastRP {
         edgeStorageLevel = StorageLevel.MEMORY_AND_DISK_SER,
         vertexStorageLevel = StorageLevel.MEMORY_AND_DISK_SER)
       .partitionBy(PartitionStrategy.EdgePartition1D, numPartitions)
-    }
+  }
 }
