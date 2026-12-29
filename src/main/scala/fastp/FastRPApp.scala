@@ -248,59 +248,7 @@ object FastRPApp {
     result
   }
 
-  private def loadEdges(spark: SparkSession, opts: CliOptions, fmt: String): (DataFrame, Option[String]) = {
-    val path = opts.edgesPath.get
-    fmt match {
-      case "parquet" => (spark.read.parquet(path), None)
-      case "json"    => (spark.read.json(path), None)
-      case "csv" =>
-        val df = spark.read
-          .option("header", opts.header.getOrElse(true).toString)
-          .option("sep", opts.delimiter.getOrElse(","))
-          .option("inferSchema", "true")
-          .csv(path)
-        (df, None)
-      case "edgelist" =>
-        val delim = opts.delimiter
-        val skipHeader = opts.header.getOrElse(false)
-        val raw = spark.read.textFile(path).rdd
-        val lines = if (skipHeader) {
-          raw.mapPartitionsWithIndex { (idx, it) => if (idx == 0) it.drop(1) else it }
-        } else raw
-        val cleaned = lines.map(_.trim).filter(l => l.nonEmpty && !l.startsWith("#"))
-        val hasWeight = opts.weightCol.isDefined || {
-          val sample = cleaned.take(1).headOption
-          sample.exists(s => splitEdgeLine(s, delim).length >= 3)
-        }
-        val weightName = opts.weightCol.getOrElse("weight")
-        val schema = if (hasWeight) {
-          StructType(Seq(
-            StructField(opts.srcCol, LongType, nullable = false),
-            StructField(opts.dstCol, LongType, nullable = false),
-            StructField(weightName, DoubleType, nullable = false)
-          ))
-        } else {
-          StructType(Seq(
-            StructField(opts.srcCol, LongType, nullable = false),
-            StructField(opts.dstCol, LongType, nullable = false)
-          ))
-        }
-        val rows = cleaned.map { line =>
-          val parts = splitEdgeLine(line, delim)
-          if (hasWeight) {
-            val w = if (parts.length >= 3) parts(2).toDouble else 1.0
-            org.apache.spark.sql.Row(parts(0).toLong, parts(1).toLong, w)
-          } else {
-            org.apache.spark.sql.Row(parts(0).toLong, parts(1).toLong)
-          }
-        }
-        (spark.createDataFrame(rows, schema), if (hasWeight) Some(weightName) else None)
-      case other =>
-        throw new IllegalArgumentException(s"Unsupported input format: $other")
-    }
-  }
-
-  private def loadVertices(spark: SparkSession, path: String, opts: CliOptions, fmt: String): DataFrame = fmt match {
+  private def readTabular(spark: SparkSession, path: String, opts: CliOptions, fmt: String): DataFrame = fmt match {
     case "parquet" => spark.read.parquet(path)
     case "json"    => spark.read.json(path)
     case "csv" =>
@@ -309,15 +257,57 @@ object FastRPApp {
         .option("sep", opts.delimiter.getOrElse(","))
         .option("inferSchema", "true")
         .csv(path)
-    case "edgelist" =>
-      val lines = spark.read.textFile(path).rdd.map(_.trim).filter(l => l.nonEmpty && !l.startsWith("#"))
-      val rows = lines.map { line =>
-        val parts = splitEdgeLine(line, opts.delimiter)
-        org.apache.spark.sql.Row(parts(0).toLong)
-      }
-      spark.createDataFrame(rows, StructType(Seq(StructField(opts.idCol, LongType, nullable = false))))
     case other =>
-      throw new IllegalArgumentException(s"Unsupported vertex format: $other")
+      throw new IllegalArgumentException(s"Unsupported input format: $other")
+  }
+
+  private def loadEdges(spark: SparkSession, opts: CliOptions, fmt: String): (DataFrame, Option[String]) = {
+    val path = opts.edgesPath.get
+    if (fmt != "edgelist") return (readTabular(spark, path, opts, fmt), None)
+
+    val delim = opts.delimiter
+    val skipHeader = opts.header.getOrElse(false)
+    val raw = spark.read.textFile(path).rdd
+    val lines = if (skipHeader) {
+      raw.mapPartitionsWithIndex { (idx, it) => if (idx == 0) it.drop(1) else it }
+    } else raw
+    val cleaned = lines.map(_.trim).filter(l => l.nonEmpty && !l.startsWith("#"))
+    val hasWeight = opts.weightCol.isDefined ||
+      cleaned.take(1).headOption.exists(s => splitEdgeLine(s, delim).length >= 3)
+    val weightName = opts.weightCol.getOrElse("weight")
+    val schema = if (hasWeight) {
+      StructType(Seq(
+        StructField(opts.srcCol, LongType, nullable = false),
+        StructField(opts.dstCol, LongType, nullable = false),
+        StructField(weightName, DoubleType, nullable = false)
+      ))
+    } else {
+      StructType(Seq(
+        StructField(opts.srcCol, LongType, nullable = false),
+        StructField(opts.dstCol, LongType, nullable = false)
+      ))
+    }
+    val rows = cleaned.map { line =>
+      val parts = splitEdgeLine(line, delim)
+      if (hasWeight) {
+        val w = if (parts.length >= 3) parts(2).toDouble else 1.0
+        org.apache.spark.sql.Row(parts(0).toLong, parts(1).toLong, w)
+      } else {
+        org.apache.spark.sql.Row(parts(0).toLong, parts(1).toLong)
+      }
+    }
+    (spark.createDataFrame(rows, schema), if (hasWeight) Some(weightName) else None)
+  }
+
+  private def loadVertices(spark: SparkSession, path: String, opts: CliOptions, fmt: String): DataFrame = {
+    if (fmt != "edgelist") return readTabular(spark, path, opts, fmt)
+
+    val lines = spark.read.textFile(path).rdd.map(_.trim).filter(l => l.nonEmpty && !l.startsWith("#"))
+    val rows = lines.map { line =>
+      val parts = splitEdgeLine(line, opts.delimiter)
+      org.apache.spark.sql.Row(parts(0).toLong)
+    }
+    spark.createDataFrame(rows, StructType(Seq(StructField(opts.idCol, LongType, nullable = false))))
   }
 
   private def splitEdgeLine(line: String, delimiter: Option[String]): Array[String] = delimiter match {

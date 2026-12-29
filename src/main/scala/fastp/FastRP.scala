@@ -6,6 +6,7 @@ import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.graphx.{EdgeDirection, EdgeTriplet, Graph, VertexId, VertexRDD}
 import org.apache.spark.mllib.linalg.Vectors
 import org.apache.spark.mllib.stat.Statistics
+import org.apache.spark.rdd.RDD
 
 import scala.reflect.ClassTag
 import scala.util.Random
@@ -38,20 +39,28 @@ object FastRP {
 
   /** Zero-mean, unit-variance column standardization for embedding vectors (safe for zero-variance columns). */
   def standardize(embeddings: VertexRDD[Array[Double]]): VertexRDD[Array[Double]] = {
-    val stats = Statistics.colStats(embeddings.map { case (_, v) => Vectors.dense(v) })
-    val mean = stats.mean.toArray
-    val stddev = stats.variance.toArray.map(v => if (v > 0.0) math.sqrt(v) else 1.0)
-    val statsBc = embeddings.sparkContext.broadcast((mean, stddev))
+    val statsBc = embeddings.sparkContext.broadcast(standardizationStats(embeddings))
     embeddings.mapValues { x =>
       val (m, s) = statsBc.value
-      val result = new Array[Double](x.length)
-      var i = 0
-      while (i < x.length) {
-        result(i) = (x(i) - m(i)) / s(i)
-        i += 1
-      }
-      result
+      applyStandardization(x, m, s)
     }
+  }
+
+  private[fastp] def standardizationStats(rows: RDD[(VertexId, Array[Double])]): (Array[Double], Array[Double]) = {
+    val stats = Statistics.colStats(rows.map { case (_, v) => Vectors.dense(v) })
+    val mean = stats.mean.toArray
+    val stddev = stats.variance.toArray.map(v => if (v > 0.0) math.sqrt(v) else 1.0)
+    (mean, stddev)
+  }
+
+  private[fastp] def applyStandardization(vec: Array[Double], mean: Array[Double], stddev: Array[Double]): Array[Double] = {
+    val result = new Array[Double](vec.length)
+    var i = 0
+    while (i < vec.length) {
+      result(i) = (vec(i) - mean(i)) / stddev(i)
+      i += 1
+    }
+    result
   }
 
   /** Return the k nearest vertices by cosine distance (ascending), optionally excluding a vertex ID. */
@@ -62,17 +71,9 @@ object FastRP {
       excludeSelf: Option[VertexId] = None
   ): Array[(VertexId, Double)] = {
     require(k > 0, s"k must be > 0, got $k")
-    val queryBc = embeddings.sparkContext.broadcast(queryVector)
-    try {
-      val scored = excludeSelf match {
-        case Some(selfId) => embeddings.filter { case (id, _) => id != selfId }
-        case None => embeddings
-      }
-      scored
-        .mapValues(arr => cosineDistance(arr, queryBc.value))
+    withBroadcastQuery(embeddings.sparkContext, queryVector) { queryBc =>
+      scoredEmbeddings(embeddings, queryBc, excludeSelf)
         .takeOrdered(k)(Ordering.by[(VertexId, Double), Double](_._2))
-    } finally {
-      queryBc.destroy()
     }
   }
 
@@ -85,20 +86,30 @@ object FastRP {
       excludeSelf: Option[VertexId]
   ): Array[KnnResult[VD]] = {
     require(k > 0, s"k must be > 0, got $k")
-    val queryBc = embeddings.sparkContext.broadcast(queryVector)
-    try {
-      val scored = excludeSelf match {
-        case Some(selfId) => embeddings.filter { case (id, _) => id != selfId }
-        case None => embeddings
-      }
-      scored
-        .mapValues(arr => cosineDistance(arr, queryBc.value))
+    withBroadcastQuery(embeddings.sparkContext, queryVector) { queryBc =>
+      scoredEmbeddings(embeddings, queryBc, excludeSelf)
         .innerJoin(labels) { (id, dist, label) => KnnResult(id, label, dist) }
         .values
         .takeOrdered(k)(Ordering.by[KnnResult[VD], Double](_.distance))
-    } finally {
-      queryBc.destroy()
     }
+  }
+
+  private def withBroadcastQuery[A](sc: SparkContext, queryVector: Array[Double])(f: Broadcast[Array[Double]] => A): A = {
+    val queryBc = sc.broadcast(queryVector)
+    try f(queryBc)
+    finally queryBc.destroy()
+  }
+
+  private def scoredEmbeddings(
+      embeddings: VertexRDD[Array[Double]],
+      queryBc: Broadcast[Array[Double]],
+      excludeSelf: Option[VertexId]
+  ): VertexRDD[Double] = {
+    val filtered = excludeSelf match {
+      case Some(selfId) => embeddings.filter { case (id, _) => id != selfId }
+      case None => embeddings
+    }
+    filtered.mapValues(arr => cosineDistance(arr, queryBc.value))
   }
 
   /** Return the k nearest labeled vertices by cosine distance (ascending). */
