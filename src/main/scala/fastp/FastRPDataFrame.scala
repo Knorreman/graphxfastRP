@@ -2,8 +2,7 @@ package fastp
 
 import org.apache.spark.graphx.{Edge, Graph, VertexId}
 import org.apache.spark.ml.linalg.{Vector => MLVector}
-import org.apache.spark.mllib.linalg.{Vector => MLLibVector, Vectors => MLLibVectors}
-import org.apache.spark.mllib.stat.Statistics
+import org.apache.spark.mllib.linalg.{Vector => MLLibVector}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.functions.{col, udf}
@@ -130,19 +129,10 @@ object FastRPDataFrame {
     val rows = embeddings.select(col(idCol).cast(LongType), col(embeddingCol)).rdd.map { row =>
       (row.getLong(0), toDoubleArray(row.get(1), embeddingCol))
     }
-    val stats = Statistics.colStats(rows.map { case (_, v) => MLLibVectors.dense(v) })
-    val mean = stats.mean.toArray
-    val stddev = stats.variance.toArray.map(v => if (v > 0.0) math.sqrt(v) else 1.0)
-    val statsBc = embeddings.sparkSession.sparkContext.broadcast((mean, stddev))
+    val statsBc = embeddings.sparkSession.sparkContext.broadcast(FastRP.standardizationStats(rows))
     val scaled = rows.map { case (id, v) =>
       val (m, s) = statsBc.value
-      val out = new Array[Double](v.length)
-      var i = 0
-      while (i < v.length) {
-        out(i) = (v(i) - m(i)) / s(i)
-        i += 1
-      }
-      (id, out)
+      (id, FastRP.applyStandardization(v, m, s))
     }
     val spark = embeddings.sparkSession
     import spark.implicits._
